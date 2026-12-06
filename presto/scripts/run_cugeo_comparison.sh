@@ -16,6 +16,10 @@
 # it. It prints, per query, the median elapsed time of each worker and whether
 # the answers agree: every value exactly, except DOUBLEs to a relative 1e-9
 # (summation order differs), and that cuGeo's operators ran on the GPU worker.
+# A query may have presto/cugeo_comparison/<query>.env, lines NAME=VALUE of the
+# GPU worker's CUGEO_PRESTO_* budget variables; the worker reads them at start,
+# so the GPU cluster starts once per distinct set of them, and a query without
+# the file runs with the caller's environment.
 # Each run's rows and Presto's query statistics go to -o (default
 # cugeo_comparison_results/sf<N>-<date> under this directory). Exits nonzero
 # when an answer differs or cuGeo did not run.
@@ -104,9 +108,20 @@ for table, spec in json.load(open("/tables.json")).items():
 
 export -f cli
 export SCHEMA
-for worker in cpu gpu; do
-  start "${worker}"
-  for query in ${QUERIES}; do
+# The query's GPU budget settings: its .env file's lines, or nothing.
+settings() {
+  local file="${COMPARISON}/$1.env"
+  if [[ -f "${file}" ]]; then
+    { grep -vE '^\s*(#|$)' "${file}" || true; } | while IFS= read -r line; do
+      [[ "${line}" =~ ^CUGEO_PRESTO_[A-Z_]+=[0-9]+$ ]] || { echo "ERROR: ${file}: not a CUGEO_PRESTO_ budget: ${line}" >&2; exit 1; }
+      echo "${line}"
+    done
+  fi
+}
+for query in ${QUERIES}; do settings "${query}" > /dev/null || exit 1; done
+run_queries() {
+  local worker="$1"; shift
+  for query in "$@"; do
     for run in $(seq 0 "${RUNS}"); do
       # The CLI exits nonzero on a failed query; the report records the failure.
       output="$(cli --debug --execute "$(cat "${COMPARISON}/${query}.sql")" || true)"
@@ -120,11 +135,30 @@ error = info.get('failureInfo') or {}
 print(info['queryStats']['elapsedTime'], info['state'], error.get('message', ''))" "${OUT}/${worker}-${query}-${run}.json")"
     done
   done
+}
+start cpu
+run_queries cpu ${QUERIES}
+"${SCRIPT_DIR}/stop_presto.sh" > /dev/null 2>&1
+# One GPU cluster per distinct set of budget settings, in the queries' order.
+declare -A groups=()
+order=()
+for query in ${QUERIES}; do
+  key="+$(settings "${query}" | tr '\n' ' ')"  # never empty: an associative array has no "" key
+  [[ -v "groups[${key}]" ]] || order+=("${key}")
+  groups["${key}"]+="${query} "
+done
+for key in "${order[@]}"; do
+  [[ "${key}" != "+" ]] && echo "GPU worker with ${key#+}for: ${groups[${key}]}"
+  (
+    for assignment in ${key#+}; do export "${assignment}"; done
+    start gpu
+    run_queries gpu ${groups[${key}]}
+  ) || exit 1
   "${SCRIPT_DIR}/stop_presto.sh" > /dev/null 2>&1
 done
 
-python3 - "${OUT}" "${RUNS}" ${QUERIES} <<'PY'
-import csv, json, math, re, statistics, sys
+COMPARISON="${COMPARISON}" python3 - "${OUT}" "${RUNS}" ${QUERIES} <<'PY'
+import csv, json, math, os, re, statistics, sys
 out, runs, queries = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 units = {"ns": 1e-9, "us": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600, "d": 86400}
 def seconds(text):
@@ -155,6 +189,8 @@ for query in queries:
     operators = {o["operatorType"] for o in json.load(open(f"{out}/gpu-{query}-1.json"))["queryStats"]["operatorSummaries"]}
     cugeo = sorted(o for o in operators if o.startswith("CuGeo"))
     states_ok = entry["cpu"]["state"] == ["FINISHED"] and entry["gpu"]["state"] == ["FINISHED"]
+    env = os.path.join(os.environ["COMPARISON"], f"{query}.env")
+    entry["gpu_settings"] = [l.strip() for l in open(env) if l.strip() and not l.lstrip().startswith("#")] if os.path.exists(env) else []
     entry.update(answers_agree=agree, cugeo_operators=cugeo, rows=len(cpu),
                  gpu_errors=sorted({(json.load(open(f"{out}/gpu-{query}-{run}.json")).get("failureInfo") or {}).get("message", "")
                                     for run in range(1, runs + 1)} - {""}))
@@ -162,7 +198,7 @@ for query in queries:
     report[query] = entry
     print(f"{query:18} {entry['cpu']['median_s']:13.3f} {entry['gpu']['median_s']:13.3f} "
           f"{entry['cpu']['median_s'] / entry['gpu']['median_s']:7.1f}x  {'agree' if agree else 'DIFFER':7}  "
-          f"{', '.join(cugeo) if cugeo else 'NONE'}{'' if states_ok else '  (a run failed: ' + '; '.join(entry['gpu_errors']) + ')'}")
+          f"{', '.join(cugeo) if cugeo else 'NONE'}{'  (' + ' '.join(entry['gpu_settings']) + ')' if entry['gpu_settings'] else ''}{'' if states_ok else '  (a run failed: ' + '; '.join(entry['gpu_errors']) + ')'}")
 json.dump(report, open(f"{out}/report.json", "w"), indent=1)
 print(f"\nDetails in {out}")
 sys.exit(1 if failed else 0)
