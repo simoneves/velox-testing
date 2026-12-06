@@ -9,5 +9,10 @@
  "building": {
   "columns": [["b_buildingkey", "bigint"], ["b_name", "varchar"], ["b_boundary", "varbinary"]],
   "properties": {"cugeo.geometry.b_boundary": "polygon"}
+ },
+ "zone": {
+  "columns": [["z_zonekey", "bigint"], ["z_gersid", "varchar"], ["z_country", "varchar"], ["z_region", "varchar"],
+              ["z_name", "varchar"], ["z_subtype", "varchar"], ["z_boundary", "varbinary"]],
+  "properties": {"cugeo.geometry.z_boundary": "polygon,multipolygon"}
  }
 }
