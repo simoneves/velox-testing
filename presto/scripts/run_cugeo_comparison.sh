@@ -169,6 +169,9 @@ def rows(worker, query, run):
 def same(a, b):
     if a == b:
         return True
+    # The CLI prints a DOUBLE with a decimal point; a whole number is exact.
+    if re.fullmatch(r"-?\d+", a) or re.fullmatch(r"-?\d+", b):
+        return False
     try:
         x, y = float(a), float(b)
     except ValueError:
